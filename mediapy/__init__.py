@@ -1597,6 +1597,46 @@ class VideoReader(_VideoIO):
       self._read_via_local_file = None
 
 
+_LIMITED_8BIT_YUV_FORMATS = frozenset({
+    'yuv420p',
+    'yuv422p',
+    'yuv444p',
+    'yuva420p',
+    'yuva422p',
+    'yuva444p',
+    'yuv410p',
+    'yuv411p',
+    'yuv440p',
+})
+
+# Codecs that reject limited-range (-color_range tv) encoding.
+_FULL_RANGE_ONLY_CODECS = frozenset({'mjpeg', 'amv', 'roqvideo'})
+
+
+def _has_color_override_args(ffmpeg_args: Sequence[str]) -> bool:
+  """Returns True if caller ffmpeg_args override video color, filter, or codec."""
+  for arg in ffmpeg_args:
+    if not arg.startswith('-'):
+      continue
+    base, _, spec = arg.partition(':')
+    if base in {
+        '-color_primaries',
+        '-color_trc',
+        '-colorspace',
+        '-color_range',
+        '-vf',
+        '-filter_complex',
+        '-pix_fmt',
+        '-vcodec',
+    }:
+      return True
+    if base in {'-filter', '-c', '-codec'} and (
+        not spec or spec.startswith('v')
+    ):
+      return True
+  return False
+
+
 class VideoWriter(_VideoIO):
   """Context to write a compressed video.
 
@@ -1808,6 +1848,40 @@ class VideoWriter(_VideoIO):
         audio_output_args = ['-c:a', self.audio_codec]
         allowed_input_files.append(audio_path)
 
+      input_color_args = []
+      color_args = []
+      # Explicitly tag all four color fields for 8-bit sRGB/grayscale-to-YUV
+      # encodes so players do not default untagged HD videos to BT.709. FFmpeg
+      # leaves primaries and transfer unchanged during RGB-to-YUV conversion, so
+      # the output keeps sRGB primaries (shared with BT.709) and IEC 61966-2-1
+      # transfer, paired with FFmpeg's default limited-range BT.601 (SMPTE-170M)
+      # YCbCr matrix. Tag both input (for FFmpeg 8+/9+ filter propagation) and
+      # output unless the caller overrides color, filter, or codec flags.
+      if (
+          self.dtype == np.uint8
+          and self.input_format in ('rgb', 'gray')
+          and self.encoded_format in _LIMITED_8BIT_YUV_FORMATS
+          and not self.codec.endswith('rgb')
+          and self.codec not in _FULL_RANGE_ONLY_CODECS
+          and not _has_color_override_args(self.ffmpeg_args)
+      ):
+        input_color_args = [
+            '-color_primaries',
+            'bt709',
+            '-color_trc',
+            'iec61966-2-1',
+        ]
+        color_args = [
+            '-color_primaries',
+            'bt709',
+            '-color_trc',
+            'iec61966-2-1',
+            '-colorspace',
+            'smpte170m',
+            '-color_range',
+            'tv',
+        ]
+
       command = (
           [
               '-v',
@@ -1822,6 +1896,9 @@ class VideoWriter(_VideoIO):
               f'{width}x{height}',
               '-r',
               f'{self.fps}',
+          ]
+          + input_color_args
+          + [
               '-i',
               '-',
           ]
@@ -1833,6 +1910,7 @@ class VideoWriter(_VideoIO):
               '-pix_fmt',
               self.encoded_format,
           ]
+          + color_args
           + self._bitrate_args
           + self.ffmpeg_args
           + ['-y', tmp_name]
