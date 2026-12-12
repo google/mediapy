@@ -1946,6 +1946,8 @@ class _VideoArray(_BaseArray):
 def read_video(path_or_url: _Path, **kwargs: Any) -> _VideoArray:
   """Returns an array containing all images read from a compressed video file.
 
+  For an MP4 byte buffer, use `decompress_video`.
+
   >>> video = read_video('/tmp/river.mp4')
   >>> print(f'The framerate is {video.metadata.fps} frames/s.')
   >>> show_video(video)
@@ -1954,7 +1956,7 @@ def read_video(path_or_url: _Path, **kwargs: Any) -> _VideoArray:
   >>> show_video(read_video(url))
 
   Args:
-    path_or_url: Input video file.
+    path_or_url: Local video file path or URL.
     **kwargs: Additional parameters for `VideoReader`.
 
   Returns:
@@ -2025,7 +2027,20 @@ def compress_video(
 
 
 def decompress_video(data: bytes, **kwargs: Any) -> _NDArray:
-  """Returns video images from an MP4-compressed data buffer."""
+  """Returns video frames decoded from an MP4 byte buffer.
+
+  >>> data = compress_video(moving_circle((32, 32), num_images=3), fps=10)
+  >>> len(decompress_video(data))
+  3
+
+  Args:
+    data: MP4 bytes, such as the output of `compress_video` with its default
+      codec.
+    **kwargs: Additional parameters for `VideoReader`.
+
+  Returns:
+    A NumPy array of frames with the same `metadata` attribute as `read_video`.
+  """
   with tempfile.TemporaryDirectory() as directory_name:
     tmp_path = pathlib.Path(directory_name) / 'file.mp4'
     tmp_path.write_bytes(data)
