@@ -822,6 +822,74 @@ class MediapyTest(parameterized.TestCase):
     self.assertEqual(video.dtype, new_video.dtype)
     self._check_similar(video, new_video, max_rms=8.0)
 
+  def test_video_color_metadata(self):
+    rgb_video = media.moving_circle((64, 64), num_images=4, dtype=np.uint8)
+    gray_video = rgb_video[..., 0]
+
+    def probe_ffmpeg_stderr(path: pathlib.Path) -> str:
+      with media._run_ffmpeg(
+          ['-nostdin', '-i', str(path)],
+          stderr=media.subprocess.PIPE,
+          allowed_input_files=[str(path)],
+      ) as proc:
+        assert proc.stderr is not None
+        return proc.stderr.read().decode('utf-8')
+
+    with tempfile.TemporaryDirectory() as directory_name:
+      for name, video in [('rgb', rgb_video), ('gray', gray_video)]:
+        path = pathlib.Path(directory_name) / f'test_{name}.mp4'
+        media.write_video(path, video, fps=30, input_format=name)
+        self.assertIn(
+            'tv, smpte170m/bt709/iec61966-2-1', probe_ffmpeg_stderr(path)
+        )
+
+      # VP9 should also receive sRGB + BT.601 limited-range tags.
+      vp9_path = pathlib.Path(directory_name) / 'test_vp9.mp4'
+      media.write_video(vp9_path, rgb_video, fps=30, codec='vp9')
+      self.assertIn(
+          'tv, smpte170m/bt709/iec61966-2-1', probe_ffmpeg_stderr(vp9_path)
+      )
+
+      # Higher-bit-depth output formats should not be tagged as 8-bit BT.601.
+      ten_bit_path = pathlib.Path(directory_name) / 'test_10bit.mp4'
+      media.write_video(
+          ten_bit_path, rgb_video, fps=30, encoded_format='yuv420p10le'
+      )
+      self.assertNotIn('smpte170m', probe_ffmpeg_stderr(ten_bit_path))
+
+      # Full-range-only codecs like mjpeg must not receive -color_range tv.
+      mjpeg_path = pathlib.Path(directory_name) / 'test_mjpeg.avi'
+      media.write_video(
+          mjpeg_path,
+          rgb_video,
+          fps=30,
+          codec='mjpeg',
+          encoded_format='yuvj420p',
+      )
+      self.assertNotIn('smpte170m', probe_ffmpeg_stderr(mjpeg_path))
+
+      # Caller-supplied color/filter overrides in ffmpeg_args must be respected.
+      bt709_path = pathlib.Path(directory_name) / 'test_bt709.mp4'
+      media.write_video(
+          bt709_path,
+          rgb_video,
+          fps=30,
+          ffmpeg_args=[
+              '-vf',
+              'scale=out_color_matrix=bt709:out_range=tv',
+              '-color_primaries',
+              'bt709',
+              '-color_trc',
+              'bt709',
+              '-colorspace',
+              'bt709',
+              '-color_range',
+              'tv',
+          ],
+      )
+      self.assertIn('tv, bt709', probe_ffmpeg_stderr(bt709_path))
+      self.assertNotIn('smpte170m', probe_ffmpeg_stderr(bt709_path))
+
   def test_html_from_compressed_video(self):
     shape = 240, 320
     video = media.moving_circle(shape, 10)
