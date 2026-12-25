@@ -386,9 +386,10 @@ def to_type(array: _ArrayLike, dtype: _DTypeLike) -> _NDArray:
   """Returns media array converted to specified type.
 
   A "media array" is one in which the dtype is either a floating-point type
-  (np.float32 or np.float64) or an unsigned integer type.  The array values are
-  assumed to lie in the range [0.0, 1.0] for floating-point values, and in the
-  full range for unsigned integers, e.g. [0, 255] for np.uint8.
+  (np.float16, np.float32, or np.float64) or an unsigned integer type.  The
+  array values are assumed to lie in the range [0.0, 1.0] for floating-point
+  values, and in the full range for unsigned integers, e.g. [0, 255] for
+  np.uint8.
 
   Conversion between integers and floats maps uint(0) to 0.0 and uint(MAX) to
   1.0.  The input array may also be of type bool, whereby True maps to
@@ -437,9 +438,11 @@ def to_type(array: _ArrayLike, dtype: _DTypeLike) -> _NDArray:
       result = dst if a.ndim > 0 else dst[0]
   else:
     assert np.issubdtype(dtype2, np.floating)
-    result = a.astype(dtype2)
     if np.issubdtype(a.dtype, np.unsignedinteger):
-      result = result / dtype2.type(np.iinfo(a.dtype).max)
+      # Divide in at least float32, because float16 overflows beyond 65504.
+      dtype3 = np.promote_types(dtype2, np.float32)
+      a = a.astype(dtype3) / dtype3.type(np.iinfo(a.dtype).max)
+    result = a.astype(dtype2, copy=False)
   return result
 
 
@@ -640,8 +643,8 @@ def resize_image(image: _ArrayLike, shape: tuple[int, int]) -> _NDArray:
   # A PIL image can be multichannel only if it has 3 or 4 uint8 channels,
   # and it can be resized only if it is uint8 or float32.
   supported_single_channel = (
-      np.issubdtype(image.dtype, np.floating) or image.dtype == np.uint8
-  ) and image.ndim == 2
+      image.dtype in (np.uint8, np.float32) and image.ndim == 2
+  )
   supported_multichannel = (
       image.dtype == np.uint8 and image.ndim == 3 and image.shape[2] in (3, 4)
   )
@@ -652,8 +655,8 @@ def resize_image(image: _ArrayLike, shape: tuple[int, int]) -> _NDArray:
         dtype=image.dtype,
     )
   if image.ndim == 2:
-    # We convert to floating-point for resizing and convert back.
-    return to_type(resize_image(to_float01(image), shape), image.dtype)
+    # We convert to float32 for resizing and convert back.
+    return to_type(resize_image(to_type(image, np.float32), shape), image.dtype)
   # We resize each image channel individually.
   return np.dstack(
       [resize_image(channel, shape) for channel in np.moveaxis(image, -1, 0)]
@@ -867,6 +870,8 @@ def to_rgb(
   # vmax = np.amax(a, where=np.isfinite(a)) if vmax is None else vmax
   vmin = np.amin(np.where(np.isfinite(a), a, np.inf)) if vmin is None else vmin
   vmax = np.amax(np.where(np.isfinite(a), a, -np.inf)) if vmax is None else vmax
+  if a.dtype == np.float16:  # Avoid overflow in vmax - vmin.
+    vmin, vmax = np.float64(vmin), np.float64(vmax)
   a = (a.astype('float') - vmin) / (vmax - vmin + np.finfo(float).eps)  # pylint: disable=no-member
   if isinstance(cmap, str):
     if hasattr(matplotlib, 'colormaps'):

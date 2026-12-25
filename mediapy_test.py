@@ -33,7 +33,9 @@ import numpy as np
 # pylint: disable=missing-function-docstring, protected-access
 # pylint: disable=too-many-public-methods
 
-_TEST_TYPES = ['uint8', 'uint16', 'uint32', 'float32', 'float64']
+_TEST_UINT_TYPES = ['uint8', 'uint16', 'uint32']
+_TEST_FLOAT_TYPES = ['float16', 'float32', 'float64']
+_TEST_TYPES = _TEST_UINT_TYPES + _TEST_FLOAT_TYPES
 _TEST_SHAPES1 = [(13, 21, 3), (14, 38, 2), (16, 21, 1), (18, 20), (17, 19)]
 _TEST_SHAPES2 = [
     (128, 128, 3),
@@ -106,6 +108,11 @@ def _dominant_frequency(samples, sample_rate) -> float:
 
 class MediapyTest(parameterized.TestCase):
   """Tests for mediapy package."""
+
+  def setUp(self):
+    super().setUp()
+    # Fail on these floating-point errors, for which numpy only warns.
+    self.enter_context(np.errstate(over='raise', invalid='raise'))
 
   def assert_all_equal(self, a, b):
     if not np.all(np.asarray(a) == np.asarray(b)):
@@ -239,6 +246,7 @@ class MediapyTest(parameterized.TestCase):
         uint16=65535,
         uint32=4294967295,
         uint64=18446744073709551615,
+        float16=1.0,
         float32=1.0,
         float64=1.0,
     )
@@ -252,19 +260,36 @@ class MediapyTest(parameterized.TestCase):
     self.assertEqual(dst.shape, src.shape, msg=msg)
     self.assertEqual(dst_value, expected_value, msg=msg)
 
-  def test_to_float01(self):
-    self.assert_all_close(
-        media.to_float01(np.array([0, 1, 128, 254, 255], dtype=np.uint8)),
-        [0 / 255, 1 / 255, 128 / 255, 254 / 255, 255 / 255],
-    )
-    self.assert_all_close(
-        media.to_float01(np.array([0, 1, 128, 254, 65535], dtype=np.uint16)),
-        [0 / 65535, 1 / 65535, 128 / 65535, 254 / 65535, 65535 / 65535],
-    )
-    a = np.array([0.0, 0.1, 0.5, 0.9, 1.0])
-    self.assertIs(media.to_float01(a), a)
-    a = np.array([0.0, 0.1, 0.5, 0.9, 1.0], dtype=np.float32)
-    self.assertIs(media.to_float01(a), a)
+  @parameterized.product(
+      src_dtype=_TEST_UINT_TYPES + ['uint64'],
+      dst_dtype=_TEST_FLOAT_TYPES,
+  )
+  def test_to_float01_from_uint(self, src_dtype, dst_dtype):
+    src_max = np.iinfo(src_dtype).max
+    values = [0, 1, src_max // 5, src_max // 2, src_max - 1, src_max]
+    a = np.array(values, dtype=src_dtype)
+    # All maximum values except that of uint8 would overflow in float16.
+    output = media.to_float01(a, dtype=dst_dtype)
+    self.assertEqual(output.dtype, dst_dtype)
+    expected = [value / src_max for value in values]
+    # Allow relative rounding error, and the coarse spacing of values near zero.
+    atol, rtol = np.spacing(np.array([0.0, 1.0], dtype=dst_dtype))
+    self.assert_all_close(output, expected, rtol=rtol, atol=atol)
+    self.assertEqual(output[0], 0.0)
+    self.assertEqual(output[-1], 1.0)
+
+  @parameterized.product(
+      src_dtype=_TEST_FLOAT_TYPES,
+      dst_dtype=_TEST_FLOAT_TYPES,
+  )
+  def test_to_float01_from_float(self, src_dtype, dst_dtype):
+    a = np.array([0.0, 0.1, 0.5, 0.9, 1.0], dtype=src_dtype)
+    # A floating-point array is returned unchanged, even if dst_dtype differs.
+    self.assertIs(media.to_float01(a, dtype=dst_dtype), a)
+
+  def test_to_float01_default_dtype(self):
+    a = np.array([0, 255], dtype=np.uint8)
+    self.assertEqual(media.to_float01(a).dtype, np.float32)
 
   def test_to_uint8(self):
     self.assert_all_equal(
@@ -467,6 +492,26 @@ class MediapyTest(parameterized.TestCase):
         [[0.596078, 0.596078, 1.0], [1.0, 0.996078, 0.996078], [1.0, 0.8, 0.8]],
         atol=0.002,
     )
+
+  @parameterized.parameters(*_TEST_TYPES)
+  def test_to_rgb_range(self, str_dtype):
+    dtype = np.dtype(str_dtype)
+    num_values = 11
+    # The default colormap 'gray' of to_rgb() has only 256 entries (error up to
+    # 1 / 255), and astype() truncates the uint8 values (another 1 / 255).
+    atol = 2 / 255
+    if str_dtype in _TEST_FLOAT_TYPES:
+      # In float16, 40_000 is finite but the difference vmax - vmin is not.
+      ranges = [(-0.3331, 0.9), (-40_000.0, 40_000.0)]
+    else:
+      ranges = [(0, np.iinfo(dtype).max)]
+    for vmin, vmax in ranges:
+      a = np.linspace(vmin, vmax, num_values).astype(dtype)
+      rgb = media.to_rgb(a)
+      self.assert_all_equal(rgb, media.to_rgb(a.astype(np.float64)))
+      self.assert_all_equal(rgb, media.to_rgb(a, vmin=a[0], vmax=a[-1]))
+      expected = np.linspace(0.0, 1.0, num_values)
+      self.assert_all_close(rgb[:, 0], expected, atol=atol)
 
   def test_uint8_to_rgb(self):
     a = np.array([100, 120, 140], dtype=np.uint8)
